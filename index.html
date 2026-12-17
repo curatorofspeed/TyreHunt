@@ -1951,6 +1951,8 @@ function funnel(step){
   try{
     if (/^(localhost|127\.|\[::1\]|0\.0\.0\.0)/.test(location.hostname)) return;
     if (FUNNEL_STEPS.indexOf(step) < 0 || funnelSent.has(step)) return;
+    // search crawlers and test robots run the page with empty storage: every visit would look like a new phone
+    if (navigator.webdriver || /headless|lighthouse|crawl|spider|slurp|facebookexternalhit|[a-z]bot\//i.test(navigator.userAgent || "")) return;
     if (localStorage.getItem("th:f:dev") !== "new") return;
     const k = "th:f:" + step;
     if (localStorage.getItem(k)) return;
