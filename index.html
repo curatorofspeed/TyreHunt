@@ -1938,6 +1938,44 @@ function telemetry(kind, err){
     }).catch(() => {});
   }catch(e){}
 }
+/* First-time funnel (Dec 17 2026): where do new people stop — the welcome
+   screen, the camera prompt, the first shot, sign-in, the first kept capture?
+   Each step is counted once per phone or browser as an anonymous daily total:
+   the request carries only the step's name (no account, device id or
+   location) and the server keeps one number per step per day. Phones that
+   used the app before this shipped are marked "pre" and never counted, so the
+   numbers are new devices only. */
+const FUNNEL_STEPS = ["open","intro","cam_ok","cam_no","cam_none","shot","signin","capture"];
+const funnelSent = new Set();
+function funnel(step){
+  try{
+    if (/^(localhost|127\.|\[::1\]|0\.0\.0\.0)/.test(location.hostname)) return;
+    if (FUNNEL_STEPS.indexOf(step) < 0 || funnelSent.has(step)) return;
+    if (localStorage.getItem("th:f:dev") !== "new") return;
+    const k = "th:f:" + step;
+    if (localStorage.getItem(k)) return;
+    funnelSent.add(step);
+    fetch(CONFIG.supabaseUrl + "/rest/v1/rpc/funnel_tick", {
+      method: "POST", keepalive: true,
+      headers: { "Content-Type": "application/json", apikey: CONFIG.supabaseAnon,
+                 Authorization: "Bearer " + CONFIG.supabaseAnon },
+      body: JSON.stringify({ p_step: step })
+    }).then(r => {
+      if (r.ok){ try{ localStorage.setItem(k, "1"); }catch(_e){} }
+      else funnelSent.delete(step);
+    }).catch(() => { funnelSent.delete(step); });   // offline: try again next time it happens
+  }catch(e){}
+}
+function funnelBoot(){
+  try{
+    let dev = localStorage.getItem("th:f:dev");
+    if (!dev){
+      dev = (state.seenIntro || (state.spots && state.spots.length)) ? "pre" : "new";
+      localStorage.setItem("th:f:dev", dev);
+    }
+    if (dev === "new") funnel("open");
+  }catch(e){}
+}
 window.addEventListener("error", (e) => {
   const er = e.error || { message: e.message };
   try{ er.__src = (e.filename || "") + ":" + (e.lineno || 0) + ":" + (e.colno || 0); }catch(_e){}
@@ -3120,6 +3158,7 @@ document.addEventListener("click", async (ev) => {
 });
 $("introGo").addEventListener("click", async () => {
   state.seenIntro = true;
+  funnel("intro");
   setTimeout(coachFirstShutter, 400);
   await Store.save();
   const kb = $("intro").contains(document.activeElement);
@@ -3962,6 +4001,7 @@ async function joinMeet(m){
   }
   const firstRun = !state.seenIntro;
   state.seenIntro = true;
+  if (firstRun) funnel("intro");
   await Store.save();
   meetCardData = null;
   $("meetCard").classList.remove("on");
@@ -6189,6 +6229,7 @@ async function startCam(){
     $("cam").srcObject = stream;
     try{ await $("cam").play(); }catch(_){}
     $("nocam").style.display = "none";
+    funnel("cam_ok");
     track = stream.getVideoTracks()[0];
     if (track) track.addEventListener("ended", () => {
       if (document.visibilityState === "visible" && !busy) startCam();
@@ -6201,6 +6242,9 @@ async function startCam(){
     $("cam").style.transform = "";
     $("zoomChip").classList.remove("on");
   }catch(e){
+    const cnm = e && e.name;
+    if (cnm === "NotAllowedError" || cnm === "SecurityError") funnel("cam_no");
+    else if (cnm === "NotFoundError" || cnm === "OverconstrainedError" || !navigator.mediaDevices) funnel("cam_none");
     telemetry("camera", e);
     stream = null; track = null;
     $("nocam").style.display = "flex";
@@ -6413,6 +6457,7 @@ function detectUI(mode, data){
 
 async function runVerify(canvas, source){
   busy = true; $("shutter").disabled = true;
+  funnel("shot");
   sfx("shutter"); haptic(15);
   const fz = $("freeze");
   fz.style.backgroundImage = "url(" + canvas.toDataURL("image/jpeg", .8) + ")";
@@ -6744,6 +6789,7 @@ async function processResult(res, canvas, source, ctx){
     ai: { make: res.make || "", model: res.model || "", year: res.year_range || "" }
   };
   state.spots.unshift(spot);
+  funnel("capture");
   if (counts){
     checkSets().forEach(h => lastQuestHits.push(h));
     // set near-miss: the moment a set needs exactly one more car, say so — once
@@ -9203,8 +9249,10 @@ async function initSupabase(){
     sb = window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseAnon);
     const { data } = await sb.auth.getSession();
     sbSession = (data && data.session) || null;
+    if (sbSession) funnel("signin");
     sb.auth.onAuthStateChange((_e, s) => {
       sbSession = s;
+      if (s) funnel("signin");
       restoreProfile();
       fetchPlan();
       initRealtime();
@@ -10851,6 +10899,7 @@ async function overlayTerritory(ctx, X, Y, minLa, maxLa, minLo, maxLo){
     state.rekeyedTags = 1;
   }
   await Store.save();
+  funnelBoot();
   window.__sbReady = initSupabase();
   // a poster scan lands on the meet card instead of the intro
   const meetArrival = /[?&]lobby=/i.test(location.search);
