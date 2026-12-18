@@ -61,7 +61,7 @@
    <body> picks the promise up. Kept in step with I18N_LANGS / I18N_V there. */
 (function(){
   try {
-    var V = "66535162f7", L = ["fr", "es", "de", "it", "pt", "ja", "th", "ar"];
+    var V = "273a8d097d", L = ["fr", "es", "de", "it", "pt", "ja", "th", "ar"];
     var l = localStorage.getItem("th:lang") || ((navigator.language || "en").slice(0, 2)).toLowerCase();
     if (L.indexOf(l) < 0) return;
     if (localStorage.getItem("th:i18n:" + l + ":v") === V) return;   // cached for this build
@@ -3227,6 +3227,14 @@ function verifiedAngleCount(s){
 function isFullDossier(s){ return verifiedAngleCount(s) >= 3; }
 function fullDossierCount(){ return state.spots.filter(s => !s.flagged && isFullDossier(s)).length; }
 
+/* Extra photos and For Sale signs are graded by the judge, which needs an
+   account. A visitor on free checks is asked to sign in rather than left with
+   an ungraded photo and a car that never lists. */
+function angleNeedsAccount(){
+  if (!sb || !sbAuthSettled || sbSession || CONFIG.apiKey) return false;
+  needTag("Sign in to add photos or list it on The Lot");
+  return true;
+}
 function openAngles(spotId){
   agSpotId = spotId;
   $("angleSheet").classList.add("on");
@@ -3258,6 +3266,7 @@ function renderAngles(){
 $("agGrid").addEventListener("click", e => {
   const b = e.target.closest(".aslot");
   if (!b) return;
+  if (angleNeedsAccount()) return;
   agPending = b.dataset.angle;
   $("angleFile").click();
 });
@@ -5452,6 +5461,7 @@ document.addEventListener("click", async (ev) => {
   }
   b.disabled = true;
   b.textContent = "SYNCING…";
+  try{ await claimTrial(); }catch(e){}
   try{ await backfillSync(); }catch(e){}   // nothing on this phone is lost — it lands on the account first
   try{ await sb.auth.signOut(); }catch(e){}
   toast("Signed out");
@@ -6467,8 +6477,11 @@ async function runVerify(canvas, source){
   // Signed out with no self-hosted key, the verify call can only 401 — say the
   // truth up front instead of blaming the network, and keep the shot queued.
   if ((!sb || !sbSession) && !CONFIG.apiKey){
+    if (trialOpen(source || "camera") && await runTrial(canvas, source || "camera", fz)) return;
     await queueCapture(canvas, source || "camera");
-    detectUI("err", { title:"Saved — sign in to verify", sub:"Tap the streak ring to sign in; your shot waits in the queue" });
+    detectUI("err", { title:"Saved — sign in to verify", sub: (state.trial && state.trial.left === 0)
+      ? "Your free checks are used. Tap the streak ring to sign in; your shot waits in the queue"
+      : "Tap the streak ring to sign in; your shot waits in the queue" });
     busy = false; $("shutter").disabled = false;
     setTimeout(() => { fz.style.display = "none"; }, 700);
     return;
@@ -6505,6 +6518,113 @@ function startVerifyStages(){
 }
 function stopVerifyStages(){ if (stageTimer){ clearInterval(stageTimer); stageTimer = null; } }
 
+/* Free first checks (Dec 17 2026). Signed out, a newcomer's first few camera
+   shots are judged for real instead of waiting in the queue. The server keeps
+   each verdict against this phone's random trial code (state.trial.s) and caps
+   it (3 counted cars, 5 tries, per network and per day); at sign-in
+   trial_claim moves the verdicts into the account and the cars file like any
+   other. Meets stay sign-in only. When the checks run out, shots queue as before. */
+function trialSecret(){
+  if (!state.trial || typeof state.trial !== "object") state.trial = {};
+  if (!/^[0-9a-f]{32}$/.test(state.trial.s || "")){
+    const a = new Uint8Array(16);
+    crypto.getRandomValues(a);
+    state.trial.s = Array.from(a, b => b.toString(16).padStart(2, "0")).join("");
+    Store.save();
+  }
+  return state.trial.s;
+}
+let sbAuthSettled = false;
+function trialOpen(source){
+  // a signed-in hunter's session can still be loading at launch (a token refresh
+  // on a slow signal): until it has, the shot queues exactly as it used to
+  return !!(sb && sbAuthSettled && !sbSession && !CONFIG.apiKey && window.crypto && crypto.getRandomValues &&
+    (source === "camera" || source === "capture") && !state.activeEventCode &&
+    !(state.trial && state.trial.left === 0) && navigator.onLine !== false);
+}
+async function verifyTrial(b64, retried){
+  const geo = await getGeo();
+  const r = await withTimeout(fetch(CONFIG.supabaseUrl + "/functions/v1/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: CONFIG.supabaseAnon },
+    body: JSON.stringify({ trial: trialSecret(), image_b64: b64, media_type: "image/jpeg",
+      lang: (window.__thLang ? window.__thLang() : "en"),
+      lat: geo ? geo.lat : undefined, lng: geo ? geo.lng : undefined })
+  }), 60000, "verify");
+  if (!r.ok && r.status !== 502){
+    // refused before any judging (used up, busy, too fast, photo problem): the shot queues instead
+    let j = null;
+    try{ j = await r.json(); }catch(_){}
+    const why = (j && j.trial && j.trial.why) || "";
+    if (why === "fast" && !retried){
+      // shot again inside the server's 10 s spacing (usually straight after a "no car"): wait it out once
+      const w = Math.min(12, Math.max(1, +(j.trial.wait) || 4));
+      await new Promise(res => setTimeout(res, w * 1000 + 400));
+      return verifyTrial(b64, true);
+    }
+    if (why === "used" || why === "claimed"){ state.trial.left = 0; Store.save(); }
+    else if (j && j.trial && typeof j.trial.left === "number"){ state.trial.left = j.trial.left; Store.save(); }
+    const e = new Error("trial " + r.status + (why ? " " + why : ""));
+    e.trialRefused = true;
+    throw e;
+  }
+  if (!r.ok) throw new Error("verify " + r.status);
+  const out = await r.json();
+  if (!out || !out.verdict) throw new Error("verify empty");
+  if (out.trial && typeof out.trial.left === "number") state.trial.left = out.trial.left;
+  out.verdict.__server = { phash: out.phash, flags: out.flags || [], counts: !!out.counts, meet: null, trial: out.trial || null };
+  return out.verdict;
+}
+/* true = judged and filed to this phone's Garage; false = not judged, so the caller queues it */
+async function runTrial(canvas, source, fz){
+  $("scanline").classList.add("on");
+  detectUI("busy");
+  startVerifyStages();
+  let done = false;
+  try{
+    const b64 = canvas.toDataURL("image/jpeg", .82).split(",")[1];
+    const res = await verifyTrial(b64);
+    done = true;
+    await processResult(res, canvas, source);
+    if (sbSession) afterSignIn();   // signed in while this was being judged: claim it, then file it
+    const t = res.__server && res.__server.trial;
+    if (t && res.__server.counts && typeof t.left === "number"){
+      setTimeout(() => toast(t.left > 0
+        ? "Free check · " + t.left + " left. Sign in to put your cars on the board"
+        : "That was your last free check. Sign in to keep hunting"), 1800);
+      const ring = $("profileBtn");
+      if (ring){ ring.classList.remove("call"); void ring.offsetWidth; ring.classList.add("call"); setTimeout(() => ring.classList.remove("call"), 5400); }
+    }
+  }catch(e){
+    if (!(e && e.trialRefused)) telemetry("verify", e);
+  }finally{
+    stopVerifyStages();
+    $("scanline").classList.remove("on");
+    if (done){
+      busy = false; $("shutter").disabled = false;
+      setTimeout(() => { fz.style.display = "none"; }, 400);
+    }
+  }
+  return done;
+}
+
+/* The judge flags a capture judged less than 15 s after the hunter's previous
+   unflagged one ("captures too fast"). Cars carried over at sign-in and saved
+   shots verified from the queue are all filed "now", so the next verify would
+   be flagged for a gap the hunter never shot in. Saved shots wait 16 s after
+   this phone's last filing; a live shot waits only after a carried-over
+   filing, so shooting two cars too fast is still judged exactly as before. */
+let filedAt = 0, carriedAt = 0, syncP = null, carryP = null;
+async function filingGap(queued){
+  for (let i = 0; i < 8; i++){
+    const inflight = queued ? syncP : carryP;
+    if (inflight){ try{ await inflight; }catch(e){} }
+    const w = (queued ? Math.max(filedAt, carriedAt) : carriedAt) + 16000 - Date.now();
+    if (w <= 0) return;
+    await new Promise(r => setTimeout(r, Math.min(w, 16000)));
+  }
+}
+
 async function verifyWithClaude(b64, ctx){
   // Signed-in + Supabase configured → server-side verify (key stays secret, real dedupe).
   if (sb && sbSession){
@@ -6515,6 +6635,8 @@ async function verifyWithClaude(b64, ctx){
     const queued = !!(ctx && ctx.queued);
     const geo = (ctx && "geo" in ctx) ? ctx.geo : await getGeo();
     const evCode = (ctx && ctx.eventCode !== undefined) ? ctx.eventCode : state.activeEventCode;
+    await filingGap(queued);
+    if (!sbSession) throw new Error("verify signed out");
     const r = await withTimeout(fetch(CONFIG.supabaseUrl + "/functions/v1/verify", {
       method: "POST",
       headers: {
@@ -6780,6 +6902,7 @@ async function processResult(res, canvas, source, ctx){
     price: (res.for_sale === true && typeof res.asking_price === "number") ? res.asking_price : null,
     priceCur: (res.for_sale === true && res.asking_currency) ? String(res.asking_currency) : "",
     phash, source: source || "camera", flagged: flags.join("; "),
+    trialId: (srv && srv.trial && srv.trial.id) || undefined,
     lat: geo ? geo.lat : null, lng: geo ? geo.lng : null,
     event: (meetR && meetR.pass) ? meetR.name : (ctx && ctx.event !== undefined) ? (ctx.event || "") : (state.activeEvent || ""),
     eventCode: (meetR && meetR.pass) ? meetR.code : (ctx && ctx.eventCode !== undefined) ? (ctx.eventCode || "") : (state.activeEventCode || ""),
@@ -6844,7 +6967,7 @@ async function processResult(res, canvas, source, ctx){
     if (rn !== rankBefore){ lastRankUp = rn; toast("Rank up · " + rn); }
   }
   await Store.save();
-  const syncing = syncCapture(spot);
+  const syncing = syncCapture(spot, !!(ctx && ctx.queued));
   syncing.then(() => { if (spot.rid) refreshXp(true); }).catch(() => {});
   if (counts){
     // A bounty claim is now validated against a real capture row server-side,
@@ -6942,6 +7065,7 @@ function openVerdict(spot, canvas, raw){
         vl.style.display = "";
         vl.innerHTML = '<div class="lotcall"><div><div class="k"><span>FOR SALE — LIST IT ON THE LOT</span>' + xpChip("lot_sign_verified") + '</div><div class="d">Add a close-up of the sign so buyers can read it. The judge checks it\'s a real sign, reads the price, and the car goes public.</div></div><button class="btn hot" id="vSign">ADD THE SIGN</button></div>';
         $("vSign").addEventListener("click", () => {
+          if (angleNeedsAccount()) return;
           agSpotId = spot.id; agPending = "sign";
           $("angleFile").click();
         });
@@ -6949,6 +7073,7 @@ function openVerdict(spot, canvas, raw){
         vl.style.display = "";
         vl.innerHTML = '<div class="lotcall"><div><div class="k"><span>SIGN IN THE WINDOW — IS IT FOR SALE?</span>' + xpChip("lot_sign_verified") + '</div><div class="d">If it is, add a close-up of the sign. The judge reads it, and the car goes on The Lot.</div></div><button class="btn" id="vSign">SNAP THE SIGN</button></div>';
         $("vSign").addEventListener("click", () => {
+          if (angleNeedsAccount()) return;
           agSpotId = spot.id; agPending = "sign";
           $("angleFile").click();
         });
@@ -9251,6 +9376,7 @@ async function initSupabase(){
     sb = window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseAnon);
     const { data } = await sb.auth.getSession();
     sbSession = (data && data.session) || null;
+    sbAuthSettled = true;   // only now is "no session" a fact rather than "not loaded yet"
     if (sbSession) funnel("signin");
     sb.auth.onAuthStateChange((_e, s) => {
       sbSession = s;
@@ -9393,7 +9519,8 @@ async function wipeDeviceState(){
    Sequential on purpose — phones on cell data, and the server rate-limits. */
 let backfillBusy = false;
 async function backfillSync(){
-  if (!sb || !sbSession || backfillBusy) return;
+  // captures.user_id needs the hunter's profile row: no tag yet, nothing can land
+  if (!sb || !sbSession || backfillBusy || !state.profile) return;
   backfillBusy = true;
   try{
     // spots the tag fix re-filed on this phone: the server row follows
@@ -9403,13 +9530,67 @@ async function backfillSync(){
         if (!error){ delete sp.rekeyPush; await Store.save(); }
       }catch(e){}
     }
-    const pending = state.spots.filter(sp => !sp.rid);
+    // a free check files only after trial_claim has put its receipt on the account
+    const pending = state.spots.filter(sp => !sp.rid && !filing.has(sp.id) && !(sp.trialId && !sp.trialDone));
+    let filed = 0;
     for (const sp of pending){
-      try{ await syncCapture(sp); }catch(e){}
+      try{ await syncCapture(sp, true); }catch(e){}
+      if (sp.rid) filed++;
       await new Promise(r => setTimeout(r, 400));
     }
-    if (pending.length) toast(pending.length + " capture" + (pending.length === 1 ? "" : "s") + " synced to your account");
+    if (filed){
+      toast(filed + " capture" + (filed === 1 ? "" : "s") + " synced to your account");
+      refreshXp(true);
+    }
   } finally { backfillBusy = false; }
+}
+/* Free checks move into the account: each local spot learns whether its
+   verdict still counts (the claim re-runs the duplicate checks against this
+   account). A spot the server has no verdict for files as not counting. */
+async function claimTrial(){
+  // Not before the tag exists: nothing can file until then, and a first sign-in
+  // with the wrong email ("use a different email") must not take the cars with it.
+  if (!sb || !sbSession || !state.profile) return;
+  const pend = state.spots.filter(sp => sp && sp.trialId && !sp.trialDone);
+  if (!pend.length) return;
+  const byId = {};
+  let missed = "free check wasn't claimed in time";
+  if (state.trial && state.trial.s){
+    const { data, error } = await sb.rpc("trial_claim", { p_secret: state.trial.s });
+    if (error || !data || !data.status || data.status === "signin" || data.status === "suspended") return;   // next time
+    if (data.status === "taken") missed = "free check was claimed by another account";
+    (data.receipts || []).forEach(r => { byId[r.id] = r; });
+  }
+  pend.forEach(sp => {
+    const r = byId[sp.trialId];
+    if (r){ if (!r.counts) sp.flagged = r.flags || "didn't count"; }
+    else sp.flagged = missed;
+    sp.trialDone = 1;
+  });
+  await Store.save();
+}
+/* After sign-in, in order: free checks move in (so their receipts are waiting
+   when the rows land), every unfiled car uploads, saved shots verify. One run
+   at a time: restoreProfile runs on boot and on every auth event. */
+let afterSignInRun = null, afterSignInAgain = false, pipelineDrain = false;
+function afterSignIn(){
+  // asked again mid-run (a tag just claimed, a free check that finished after
+  // sign-in): the current pass may already be past that step, so go round once more
+  if (afterSignInRun){ afterSignInAgain = true; return afterSignInRun; }
+  afterSignInRun = (async () => {
+    let rounds = 0;
+    do {
+      afterSignInAgain = false;
+      try{ await claimTrial(); }catch(e){}
+      try{ await backfillSync(); }catch(e){}
+      if (state.profile && state.queue && state.queue.length && navigator.onLine !== false){
+        pipelineDrain = true;
+        try{ await processQueue(); }catch(e){}
+        pipelineDrain = false;
+      }
+    } while (afterSignInAgain && ++rounds < 4);
+  })().finally(() => { afterSignInRun = null; afterSignInAgain = false; pipelineDrain = false; });
+  return afterSignInRun;
 }
 async function restoreProfile(){
   if (!sb || !sbSession) return;
@@ -9457,7 +9638,7 @@ async function restoreProfile(){
         setTimeout(() => { try { pi.run(); } catch(e){} }, 900);
       }
     }
-    backfillSync();    // captures made while signed out upload now
+    afterSignIn();    // free checks move in, signed-out cars upload, saved shots verify
   }catch(e){}
 }
 
@@ -9494,8 +9675,23 @@ function promptForHandle(msg){
   $("profile").classList.add("over");
   setTimeout(() => { const f = $("pfHandle"); if (f){ try{ f.focus({ preventScroll: true }); }catch(e){} } }, 300);
 }
-async function syncCapture(s){
+/* carried = filed now but shot earlier (sign-in upload, saved shot): see filingGap.
+   One filing per car at a time: the sign-in upload and a capture's own filing
+   can ask for the same car at once, and two inserts would be two rows. */
+const filing = new Map();
+function syncCapture(s, carried){
+  const live = filing.get(s.id);
+  if (live) return live;
+  const p = syncCaptureNow(s, carried).finally(() => { filing.delete(s.id); });
+  filing.set(s.id, p);
+  const q = p.catch(() => {});
+  syncP = q;
+  if (carried) carryP = q;
+  return p;
+}
+async function syncCaptureNow(s, carried){
   if (!sb || !sbSession) return;
+  if (s.trialId && !s.trialDone) return;   // a free check files only after its claim (afterSignIn)
   let imgPath = null;
   try{
     if (s.img && !s.flagged){
@@ -9533,6 +9729,7 @@ async function syncCapture(s){
       // because phash can be null, and make/model isn't unique.
       if (r && r.data && r.data.id){
         s.rid = r.data.id; Store.save();
+        if (!s.flagged){ filedAt = Date.now(); if (carried) carriedAt = filedAt; }
         notifySightings(s);
         // a sign close-up taken before this row existed is applied now
         if (s.signPath){
@@ -9887,6 +10084,7 @@ function renderProfile(){
         renderProfile(); renderHUD();
         $("profile").classList.remove("over");
         toast("Tag claimed · @" + h);
+        if (r === "ok") afterSignIn();
         if (r === "ok" && pendingIntent){
           const pi = pendingIntent; pendingIntent = null;
           setTimeout(() => { try { pi.run(); } catch(e){} }, 900);
@@ -10579,6 +10777,8 @@ async function queueCapture(canvas, source){
 }
 async function processQueue(ev){
   if (draining || !state.queue || !state.queue.length) return;
+  // mid sign-in the pipeline drains the queue itself, after the carried-over cars have filed
+  if (afterSignInRun && !pipelineDrain) return;
   if ((!sb || !sbSession) && !CONFIG.apiKey){
     // a tap on the queue pill is a request, so open sign-in; the automatic runs
     // (launch, back online) only say where things stand
@@ -10617,7 +10817,6 @@ async function processQueue(ev){
     toast(ok + " verified — filed to your garage");
     renderHUD();
   }
-  if (ok) toast(ok + " queued capture" + (ok > 1 ? "s" : "") + " verified");
 }
 $("queuePill").addEventListener("click", processQueue);
 window.addEventListener("online", processQueue);
@@ -10934,7 +11133,7 @@ async function overlayTerritory(ctx, X, Y, minLa, maxLa, minLo, maxLo){
    arrives the app shows English; when it lands everything is re-walked. */
 (function(){
 "use strict";
-var I18N = {}, I18N_LANGS = ["fr", "es", "de", "it", "pt", "ja", "th", "ar"], I18N_V = "66535162f7";  // dictionaries live in /i18n/<lang>.json (split_i18n.py); I18N_V changes with their content
+var I18N = {}, I18N_LANGS = ["fr", "es", "de", "it", "pt", "ja", "th", "ar"], I18N_V = "273a8d097d";  // dictionaries live in /i18n/<lang>.json (split_i18n.py); I18N_V changes with their content
 var cur = "";
 try { cur = localStorage.getItem("th:lang") || ""; } catch(e){}
 if (!cur){
